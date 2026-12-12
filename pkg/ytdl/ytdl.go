@@ -251,7 +251,12 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 	dl.updateLock.RLock()
 	defer dl.updateLock.RUnlock()
 
-	output, err := dl.exec(ctx, args...)
+	timeout := dl.timeout
+	if feedConfig.Provider == model.ProviderRSS && timeout == DefaultDownloadTimeout {
+		// Long podcasts on slow CDNs often need more than ten minutes.
+		timeout = time.Hour
+	}
+	output, err := dl.execTimeout(ctx, timeout, args...)
 	if err != nil {
 		// 进程正在退出：安静放弃这一次下载（临时目录由上面的 defer 清掉），
 		// episode 状态保持不变，下次刷新重新排队。
@@ -300,7 +305,11 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 }
 
 func (dl *YoutubeDl) exec(ctx context.Context, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, dl.timeout)
+	return dl.execTimeout(ctx, dl.timeout, args...)
+}
+
+func (dl *YoutubeDl) execTimeout(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	progress, _ := ctx.Value(progressKey{}).(progressFunc)

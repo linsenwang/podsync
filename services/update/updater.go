@@ -46,6 +46,7 @@ type Downloader interface {
 type TokenList []string
 
 type Manager struct {
+	pins       pinState
 	monitor    monitor
 	hostname   string
 	downloader Downloader
@@ -214,7 +215,7 @@ func (u *Manager) updateFeed(ctx context.Context, feedConfig *feed.Config, provi
 
 	episodeSet := make(map[string]struct{})
 	if err := u.db.WalkEpisodes(ctx, feedConfig.ID, func(episode *model.Episode) error {
-		if episode.Status != model.EpisodeDownloaded && episode.Status != model.EpisodeCleaned {
+		if episode.Status != model.EpisodeDownloaded && episode.Status != model.EpisodeCleaned && !u.pins.snapshot()[taskID{feedConfig.ID, episode.ID}] {
 			episodeSet[episode.ID] = struct{}{}
 		}
 		return nil
@@ -253,6 +254,7 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 	log.WithFields(log.Fields{"feed_id": feedID, "page_size": pageSize}).Debug("fetching episodes for download")
 
 	retry, _ := ctx.Value(retryMode{}).(bool)
+	pins := u.pins.snapshot()
 	// Build the list of files to download
 	err := u.db.WalkEpisodes(ctx, feedID, func(episode *model.Episode) error {
 		var (
@@ -268,7 +270,7 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 			return nil
 		}
 
-		if !matchFilters(episode, &feedConfig.Filters) {
+		if !pins.matches(feedConfig, episode) {
 			return nil
 		}
 
@@ -290,6 +292,9 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 	if feedConfig.Provider == model.ProviderRSS {
 		sort.SliceStable(downloadList, func(i, j int) bool {
 			a, b := downloadList[i], downloadList[j]
+			if pa, pb := pins[taskID{feedID, a.ID}], pins[taskID{feedID, b.ID}]; pa != pb {
+				return pa
+			}
 			if (a.Status == model.EpisodeError) != (b.Status == model.EpisodeError) {
 				return b.Status == model.EpisodeError
 			}
@@ -462,7 +467,7 @@ var errPaused = errors.New("backfill paused")
 // download slots. Recent releases can proceed while old episodes wait.
 func (u *Manager) downloadMedia(ctx context.Context, provider model.Provider, cfg *feed.Config, episode *model.Episode) (io.ReadCloser, error) {
 	if provider == model.ProviderRSS {
-		if time.Since(episode.PubDate) > 48*time.Hour {
+		if time.Since(episode.PubDate) > 48*time.Hour && !u.pins.snapshot()[taskID{cfg.ID, episode.ID}] {
 			select {
 			case u.backfill <- struct{}{}:
 			case <-ctx.Done():
@@ -636,6 +641,9 @@ func (u *Manager) cleanup(ctx context.Context, feedConfig *feed.Config) error {
 	})
 
 	for _, episode := range list[count:] {
+		if u.pins.snapshot()[taskID{feedID, episode.ID}] {
+			continue
+		}
 		logger.WithField("episode_id", episode.ID).Infof("deleting %q", episode.Title)
 
 		var (

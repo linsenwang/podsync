@@ -98,7 +98,7 @@ func (u *Manager) inventory(ctx context.Context) ([]Channel, error) {
 					c.Ready++
 					c.Size += ep.Size
 				case model.EpisodeNew, model.EpisodeAvailable, model.EpisodeError:
-					if !matchFilters(ep, &cfg.Filters) {
+					if !u.pins.snapshot().matches(cfg, ep) {
 						continue
 					}
 					if ep.Status == model.EpisodeError {

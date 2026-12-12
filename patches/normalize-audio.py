@@ -108,6 +108,19 @@ def probe(path: Path) -> dict | None:
         return None
 
 
+def duration_matches(path: Path, info: dict, output_seconds: float) -> bool:
+    if abs(output_seconds - info["duration"]) <= 2.0:
+        return True
+    if info["format"] != "mp3":
+        return False
+    # 缺少 Xing 头的 VBR MP3 可能只能按码率估算时长。逐包读取原始时间戳复核。
+    r = run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
+             "-c", "copy", "-progress", "pipe:1", "-nostats", "-f", "null", "-"])
+    times = re.findall(r"^out_time_us=(\d+)$", r.stdout, re.M)
+    return bool(r.returncode == 0 and times and "progress=end" in r.stdout
+                and abs(int(times[-1]) / 1e6 - output_seconds) <= 2.0)
+
+
 def analyze(path: Path) -> dict | None:
     """loudnorm 第一遍：只分析，不写文件。"""
     r = run([
@@ -350,7 +363,7 @@ def normalize(path: Path, force: bool = False, dry_run: bool = False) -> str:
         if not out or not out["duration"]:
             log(f"{name}: encoded file has no audio stream")
             return "error"
-        if info["duration"] and abs(out["duration"] - info["duration"]) > 2.0:
+        if not duration_matches(path, info, out["duration"]):
             log(f"{name}: duration changed {info['duration']:.1f}->{out['duration']:.1f}s, keep original")
             return "error"
         os.replace(tmp, path)

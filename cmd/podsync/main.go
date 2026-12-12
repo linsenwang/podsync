@@ -356,6 +356,12 @@ func main() {
 		}
 	})
 
+	if dir := os.Getenv("PODSYNC_PIN_DIR"); dir != "" {
+		group.Go(func() error {
+			manager.WatchPins(ctx, dir, func(id string) bool { return feedRuntime.IsEnabled(id) && queue(id, false) })
+			return nil
+		})
+	}
 	// Run cron scheduler
 	group.Go(func() error {
 		if err := feedRuntime.RegisterEnabledFeeds(cfg.Server.RunOnStart, forceUpdate); err != nil {

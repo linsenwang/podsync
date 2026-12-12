@@ -87,6 +87,31 @@ func New(cfg Config, storage http.FileSystem, database db.Storage, options Optio
 		fileServer.ServeHTTP(w, r)
 	})
 
+	// Cached RSS entries may still contain the CDN URL after a pin has
+	// finished downloading. Resolve the stable GUID on each local playback.
+	mux.HandleFunc("/api/pinned.mp3", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		fc := options.Feeds[q.Get("feed")]
+		if fc == nil || fc.Provider != model.ProviderRSS || fc.Format != model.FormatAudio || q.Get("guid") == "" {
+			http.NotFound(w, r)
+			return
+		}
+		ep, err := database.GetEpisode(r.Context(), fc.ID, q.Get("guid"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if ep.Status != model.EpisodeDownloaded {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "15")
+			http.Error(w, "local audio is not ready", http.StatusServiceUnavailable)
+			return
+		}
+		r.URL.Path = "/" + fc.ID + "/" + feed.EpisodeName(fc, ep)
+		r.URL.RawPath = ""
+		fileServer.ServeHTTP(w, r)
+	})
+
 	// Add health check endpoint
 	mux.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/health", srv.healthCheckHandler)
