@@ -9,9 +9,14 @@ ARG GOPROXY
 
 WORKDIR /build
 
-COPY . .
-
-RUN make build
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY Makefile ./
+COPY cmd/ cmd/
+COPY pkg/ pkg/
+COPY services/ services/
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build make build
+COPY html/ html/
 
 # Alpine 3.22 will go EOL on 2027-05-01
 FROM alpine:3.22
@@ -20,12 +25,13 @@ WORKDIR /app
 
 # deno is the JS runtime yt-dlp prefers (ref: https://github.com/yt-dlp/yt-dlp/issues/14404)
 # nodejs 也装上：现有 config.toml 的 YouTube feed 都显式传了 --js-runtimes node
-RUN apk --no-cache add ca-certificates python3 py3-pip ffmpeg tzdata libc6-compat deno nodejs
+# mp3gain：下载后做无损响度归一化（见 patches/normalize-audio.py）。
+RUN apk --no-cache add ca-certificates python3 py3-pip ffmpeg tzdata libc6-compat deno nodejs mp3gain
 
 # 使用 pip 安装 yt-dlp（而不是官方独立可执行文件），因为 B 站补丁需要 patch yt_dlp 模块
-RUN pip3 install --no-cache-dir --break-system-packages yt-dlp yt-dlp-ejs
+ARG YTDLP_RELEASE=latest
+RUN echo "$YTDLP_RELEASE" && pip3 install --no-cache-dir --break-system-packages yt-dlp yt-dlp-ejs
 
-RUN chmod 777 /usr/local/bin
 COPY --from=builder /build/bin/podsync /app/podsync
 COPY --from=builder /build/html/index.html /app/html/index.html
 
@@ -41,7 +47,7 @@ RUN cp /app/patches/yt_dlp_wrapper.py /usr/local/bin/yt-dlp && \
     ln -sf /usr/local/bin/yt-dlp /usr/local/bin/youtube-dl && \
     ln -sf /usr/local/bin/yt-dlp /usr/bin/youtube-dl
 
-# 入口脚本：启动时自更新 yt-dlp、打 initial_state 补丁、清理非法 XML 字符
+# 入口脚本：启动时打 initial_state 补丁
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod +x /app/docker-entrypoint.sh
 

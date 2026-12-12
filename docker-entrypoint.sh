@@ -2,10 +2,6 @@
 # Podsync 容器入口脚本，在启动 podsync 之前准备好带 B 站补丁的 yt-dlp。
 set -e
 
-# 每次启动时把 pip 安装的 yt-dlp 升到最新版（失败不阻塞启动）
-echo "[$(date)] Checking for yt-dlp updates..."
-pip3 install --break-system-packages -U yt-dlp yt-dlp-ejs 2>/dev/null || true
-
 # pip 升级不会动 /usr/local/bin/yt-dlp，但保险起见检查一次 wrapper
 if [ ! -x /usr/local/bin/yt-dlp ]; then
     echo "[$(date)] Restoring yt-dlp wrapper..."

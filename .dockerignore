@@ -2,3 +2,8 @@
 node_modules/
 vendor/
 bin/
+.git/
+**/__pycache__/
+*.toml
+data/
+db/
