@@ -79,7 +79,7 @@ func (s *S3) Create(ctx context.Context, name string, reader io.Reader) (int64, 
 	key := s.buildKey(name)
 	logger := log.WithField("key", key)
 
-	logger.Infof("uploading file to %s", s.bucket)
+	logger.Debugf("uploading file to %s", s.bucket)
 	r := &readerWithN{Reader: reader}
 	_, err := s.uploader.UploadWithContext(ctx, &s3manager.UploadInput{
 		Bucket: &s.bucket,

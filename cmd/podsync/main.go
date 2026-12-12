@@ -81,32 +81,6 @@ func updateWorkerCount() int {
 	return count
 }
 
-// feedLocks 保证同一个 feed 不会被两个 worker 同时更新：cron 只是把 feed 丢进队列，
-// 同一个 feed 在队列里可能有多份待处理项（比如启动时的全量刷新和正好到点的 cron）。
-// 单 worker 时靠串行天然互斥，多 worker 下必须显式加锁，否则会出现同一 episode 被
-// 并发下载、同一目标路径被两个写者覆盖。
-type feedLocks struct {
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
-}
-
-func newFeedLocks() *feedLocks {
-	return &feedLocks{locks: make(map[string]*sync.Mutex)}
-}
-
-func (l *feedLocks) get(feedID string) *sync.Mutex {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	lock, ok := l.locks[feedID]
-	if !ok {
-		lock = new(sync.Mutex)
-		l.locks[feedID] = lock
-	}
-
-	return lock
-}
-
 func sortedFeeds(feeds map[string]*feed.Config) []*feed.Config {
 	ids := make([]string, 0, len(feeds))
 	for id := range feeds {
@@ -118,13 +92,6 @@ func sortedFeeds(feeds map[string]*feed.Config) []*feed.Config {
 	for _, id := range ids {
 		list = append(list, feeds[id])
 	}
-
-	// RSS feeds cost one HTTP GET and have no media download, so queue them
-	// first. After a restart the cached third-party feeds are available almost
-	// immediately instead of waiting behind a pile of yt-dlp downloads.
-	sort.SliceStable(list, func(i, j int) bool {
-		return list[i].Provider == model.ProviderRSS && list[j].Provider != model.ProviderRSS
-	})
 
 	return list
 }
@@ -138,7 +105,7 @@ func (s *updateSpacer) Wait(ctx context.Context, feedConfig *feed.Config) error 
 	log.WithFields(log.Fields{
 		"feed_id": feedConfig.ID,
 		"delay":   delay,
-	}).Info("waiting before next feed update")
+	}).Debug("waiting before next feed update")
 
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -193,6 +160,8 @@ func main() {
 	// Load TOML file
 	log.Debugf("loading configuration %q", opts.ConfigPath)
 	cfg, err := LoadConfig(opts.ConfigPath)
+	// Downloaders and post-processing hooks do not need API credentials.
+	_ = os.Unsetenv("PODSYNC_YOUTUBE_API_KEY")
 	if err != nil {
 		log.WithError(err).Fatal("failed to load configuration file")
 	}
@@ -294,8 +263,7 @@ func main() {
 	}
 
 	// Queue of feeds to update
-	updates := make(chan *feed.Config, 16)
-	defer close(updates)
+	updates := make(chan *feed.Config, len(cfg.Feeds)+16)
 
 	group, ctx := errgroup.WithContext(ctx)
 	defer func() {
@@ -309,58 +277,84 @@ func main() {
 	c := cron.New(cron.WithChain(cron.SkipIfStillRunning(cron.DiscardLogger)))
 	feedRuntime := newFeedRuntime(database, cfg.Feeds, c, updates, manager.RebuildOPML)
 
-	// Run updates listener：多个 worker 从同一个队列取 feed，这样一个 feed 卡在
-	// yt-dlp 下载或 B 站风控重试上时，其他 feed 仍然能推进。
-	updateWorkers := updateWorkerCount()
-	log.Infof("running %d feed update worker(s)", updateWorkers)
-
-	feedLocks := newFeedLocks()
-
-	for i := 0; i < updateWorkers; i++ {
-		group.Go(func() error {
-			spacer := newUpdateSpacer()
-
-			for {
-				select {
-				case _feed, ok := <-updates:
-					if !ok {
-						return nil
-					}
-					if !feedRuntime.IsEnabled(_feed.ID) {
-						log.WithField("feed_id", _feed.ID).Info("skipping disabled feed")
-						continue
-					}
-					if err := spacer.Wait(ctx, _feed); err != nil {
-						return err
-					}
-					if !feedRuntime.IsEnabled(_feed.ID) {
-						log.WithField("feed_id", _feed.ID).Info("skipping disabled feed")
-						continue
-					}
-
-					lock := feedLocks.get(_feed.ID)
-					lock.Lock()
-					err := manager.Update(ctx, _feed)
-					lock.Unlock()
-
-					if err != nil {
-						// 退出时上下文被取消导致的失败不是故障，别刷 ERROR。
-						if ctx.Err() != nil {
-							log.WithField("feed_id", _feed.ID).Info("feed update interrupted by shutdown")
-						} else {
-							log.WithError(err).WithField("feed_id", _feed.ID).Errorf("failed to update feed: %s", _feed.URL)
-						}
-					} else {
-						if next := feedRuntime.NextUpdate(_feed.ID); !next.IsZero() {
-							log.WithField("feed_id", _feed.ID).Infof("next update of %s: %s", _feed.ID, next)
-						}
-					}
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		})
+	// At most one pending/running task per feed. Jitter consumes no worker
+	// slot. Independent limits keep long RSS downloads off platform workers.
+	type request struct {
+		cfg   *feed.Config
+		retry bool
 	}
+	manual := make(chan request, len(cfg.Feeds))
+	var busy sync.Map
+	queue := func(id string, retry bool) bool {
+		if _, exists := busy.LoadOrStore(id, true); exists {
+			return false
+		}
+		select {
+		case manual <- request{cfg.Feeds[id], retry}:
+			return true
+		default:
+			busy.Delete(id)
+			return false
+		}
+	}
+	workers := make(chan struct{}, updateWorkerCount())
+	rss := make(chan struct{}, 6)
+	bili := make(chan struct{}, 1)
+	group.Go(func() error {
+		var running sync.WaitGroup
+		defer running.Wait()
+		for {
+			var job request
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case job = <-manual:
+			case cfg := <-updates:
+				running.Add(1)
+				go func() {
+					defer running.Done()
+					if err := newUpdateSpacer().Wait(ctx, cfg); err == nil {
+						queue(cfg.ID, false)
+					}
+				}()
+				continue
+			}
+			running.Add(1)
+			go func(job request) {
+				defer running.Done()
+				cfg := job.cfg
+				defer busy.Delete(cfg.ID)
+				slots := workers
+				if cfg.Provider == model.ProviderRSS {
+					slots = rss
+				}
+				if isBilibiliFeedURL(cfg.URL) {
+					select {
+					case bili <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					defer func() { <-bili }()
+				}
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-slots }()
+				if !feedRuntime.IsEnabled(cfg.ID) || ctx.Err() != nil {
+					return
+				}
+				run := manager.Update
+				if job.retry {
+					run = manager.Retry
+				}
+				if err := run(ctx, cfg); err != nil && ctx.Err() == nil {
+					log.WithError(err).WithField("feed_id", cfg.ID).Error("feed update failed")
+				}
+			}(job)
+		}
+	})
 
 	// Run cron scheduler
 	group.Go(func() error {
@@ -389,6 +383,8 @@ func main() {
 		ConfigPath:     opts.ConfigPath,
 		Feeds:          cfg.Feeds,
 		SetFeedEnabled: feedRuntime.SetEnabled,
+		Controls: &web.Controls{Manager: manager, DataDir: cfg.Storage.Local.DataDir, Enabled: feedRuntime.IsEnabled, Next: feedRuntime.NextUpdate, Queue: queue,
+			Busy: func(id string) bool { _, ok := busy.Load(id); return ok }},
 	})
 
 	group.Go(func() error {

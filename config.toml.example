@@ -73,8 +73,7 @@ vimeo = [ # Multiple keys will be rotated.
   url = "https://www.youtube.com/channel/CHANNEL_NAME_TO_HOST"
 
   # Optional. Overrides the provider inferred from the URL.
-  # Set to "rss" to cache an arbitrary podcast RSS feed: podsync periodically
-  # downloads the feed XML and serves a local copy, but never downloads media.
+  # Set to "rss" to mirror podcast enclosures in page_size batches.
   # provider = "rss"
 
   # The number of episodes to query each update (keep in mind, that this might drain API token)

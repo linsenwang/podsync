@@ -271,7 +271,7 @@ func (yt *YouTubeBuilder) queryFeed(ctx context.Context, feed *model.Feed, info 
 		if err != nil {
 			return errors.Wrapf(err, "failed to get playlist metadata for %s", feed.ItemURL)
 		}
-		log.Infof("Playlist metadata: %v", metadata)
+		log.Debugf("Playlist metadata: %v", metadata)
 		if len(metadata.Thumbnails) > 0 {
 			// best qualtiy thumbnail is the last one
 			feed.CoverArt = metadata.Thumbnails[len(metadata.Thumbnails)-1].Url

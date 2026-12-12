@@ -2,17 +2,29 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 
 	"github.com/yangtfu/podsync/services/update"
 )
 
-// Whole-line highlight for entries flagged with update.FieldHighlight:
-// blue background with bright text.
+// Whole-line highlights for entries flagged with update.FieldHighlight. The
+// colour carries meaning: provider colour for new episodes, green for a finished
+// download, yellow for a skipped/failed episode.
 const (
-	highlightStart = "\x1b[44;97m"
-	highlightEnd   = "\x1b[0m"
+	colorReset = "\x1b[0m"
+
+	highlightYouTube  = "\x1b[41;97m" // red
+	highlightBilibili = "\x1b[45;97m" // magenta
+	highlightRSS      = "\x1b[46;30m" // cyan
+	highlightDefault  = "\x1b[44;97m" // blue
+	highlightSuccess  = "\x1b[42;30m" // green
+	highlightWarning  = "\x1b[43;30m" // yellow
+
+	levelError = "\x1b[31m" // red
+	levelWarn  = "\x1b[33m" // yellow
 )
 
 // lineHighlightFormatter renders flagged entries with the background colour
@@ -23,8 +35,11 @@ type lineHighlightFormatter struct {
 }
 
 func (f *lineHighlightFormatter) Format(entry *log.Entry) ([]byte, error) {
-	flagged, _ := entry.Data[update.FieldHighlight].(bool)
-	if !flagged {
+	color := highlightColor(entry)
+	if color == "" {
+		color = levelColor(entry.Level)
+	}
+	if color == "" {
 		return f.inner.Format(entry)
 	}
 
@@ -43,9 +58,56 @@ func (f *lineHighlightFormatter) Format(entry *log.Entry) ([]byte, error) {
 	}
 
 	var out bytes.Buffer
-	out.WriteString(highlightStart)
+	out.WriteString(color)
 	out.Write(bytes.TrimRight(line, "\n"))
-	out.WriteString(highlightEnd)
+	out.WriteString(colorReset)
 	out.WriteByte('\n')
 	return out.Bytes(), nil
+}
+
+func highlightColor(entry *log.Entry) string {
+	raw, ok := entry.Data[update.FieldHighlight]
+	if !ok {
+		return ""
+	}
+
+	kind := update.HighlightUpdate
+	switch value := raw.(type) {
+	case string:
+		kind = value
+	case bool:
+		if !value {
+			return ""
+		}
+	}
+
+	switch kind {
+	case update.HighlightSuccess:
+		return highlightSuccess
+	case update.HighlightWarning:
+		return highlightWarning
+	}
+
+	switch strings.ToLower(fmt.Sprint(entry.Data["provider"])) {
+	case "youtube":
+		return highlightYouTube
+	case "bilibili":
+		return highlightBilibili
+	case "rss":
+		return highlightRSS
+	default:
+		return highlightDefault
+	}
+}
+
+// levelColor makes unflagged errors and warnings stand out with foreground colour.
+func levelColor(level log.Level) string {
+	switch level {
+	case log.ErrorLevel, log.FatalLevel, log.PanicLevel:
+		return levelError
+	case log.WarnLevel:
+		return levelWarn
+	default:
+		return ""
+	}
 }

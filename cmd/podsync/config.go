@@ -127,6 +127,9 @@ func (c *Config) validate() error {
 		if f.URL == "" {
 			result = multierror.Append(result, errors.Errorf("URL is required for %q", id))
 		}
+		if f.OriginalAudio && (f.Format != model.FormatAudio || len(f.PostEpisodeDownload) == 0 || c.Storage.Type == "s3") {
+			result = multierror.Append(result, errors.Errorf("original_audio requires audio, local storage and a conversion hook for %q", id))
+		}
 		if f.UpdateDelay < 0 {
 			result = multierror.Append(result, errors.Errorf("update_delay must be non-negative for %q", id))
 		}

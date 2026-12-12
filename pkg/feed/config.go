@@ -14,8 +14,10 @@ type Config struct {
 	// URL is a full URL of the field
 	URL string `toml:"url"`
 	// Provider optionally overrides the provider inferred from URL.
-	// Set to "rss" to cache an arbitrary podcast RSS feed without downloading media.
+	// Set to "rss" to mirror a podcast RSS feed and its media.
 	Provider model.Provider `toml:"provider"`
+	// The audio hook handles conversion together with normalization.
+	OriginalAudio bool `toml:"original_audio"`
 	// PageSize is the number of pages to query from YouTube API.
 	// NOTE: larger page sizes/often requests might drain your API token.
 	PageSize int `toml:"page_size"`

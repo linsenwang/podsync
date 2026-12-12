@@ -35,6 +35,11 @@ func (l *Local) Open(name string) (http.File, error) {
 	return os.Open(path)
 }
 
+// Publish atomically moves a processed download into its public location.
+func (l *Local) Publish(staged, name string) error {
+	return os.Rename(filepath.Join(l.rootDir, staged), filepath.Join(l.rootDir, name))
+}
+
 func (l *Local) Delete(_ context.Context, name string) error {
 	path := filepath.Join(l.rootDir, name)
 	if err := os.Remove(path); err != nil {
@@ -53,7 +58,7 @@ func (l *Local) Create(_ context.Context, name string, reader io.Reader) (int64,
 		return 0, errors.Wrapf(err, "failed to mkdir: %s", path)
 	}
 
-	logger.Infof("creating file: %s", path)
+	logger.Debugf("creating file: %s", path)
 	written, err := l.copyFile(reader, path)
 	if err != nil {
 		return 0, errors.Wrap(err, "failed to copy file")
@@ -64,18 +69,25 @@ func (l *Local) Create(_ context.Context, name string, reader io.Reader) (int64,
 }
 
 func (l *Local) copyFile(source io.Reader, destinationPath string) (int64, error) {
-	dest, err := os.Create(destinationPath)
+	dest, err := os.CreateTemp(filepath.Dir(destinationPath), ".podsync-*")
 	if err != nil {
-		return 0, errors.Wrap(err, "failed to create destination file")
+		return 0, err
 	}
-
-	defer dest.Close()
-
-	written, err := io.Copy(dest, source)
-	if err != nil {
-		return 0, errors.Wrap(err, "failed to copy data")
+	defer os.Remove(dest.Name())
+	written, copyErr := io.Copy(dest, source)
+	if copyErr == nil {
+		copyErr = dest.Chmod(0644)
 	}
-
+	closeErr := dest.Close()
+	if copyErr != nil {
+		return 0, copyErr
+	}
+	if closeErr != nil {
+		return 0, closeErr
+	}
+	if err := os.Rename(dest.Name(), destinationPath); err != nil {
+		return 0, err
+	}
 	return written, nil
 }
 

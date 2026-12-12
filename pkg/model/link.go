@@ -21,8 +21,7 @@ const (
 	ProviderVimeo      = Provider("vimeo")
 	ProviderSoundcloud = Provider("soundcloud")
 	ProviderTwitch     = Provider("twitch")
-	// ProviderRSS caches an existing podcast RSS feed and serves a local copy.
-	// Media files stay on the original host; nothing is downloaded by podsync.
+	// ProviderRSS mirrors a podcast feed and its enclosures.
 	ProviderRSS = Provider("rss")
 )
 

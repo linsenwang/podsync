@@ -35,6 +35,22 @@ type Badger struct {
 
 var _ Storage = (*Badger)(nil)
 
+// badgerLogger keeps BadgerDB's routine startup chatter ("All 1 tables opened",
+// value-log replay progress) out of the podsync log. Errors still surface.
+type badgerLogger struct{}
+
+func (badgerLogger) Errorf(format string, args ...interface{}) {
+	log.Errorf(format, args...)
+}
+
+func (badgerLogger) Warningf(format string, args ...interface{}) {
+	log.Debugf(format, args...)
+}
+
+func (badgerLogger) Infof(string, ...interface{}) {}
+
+func (badgerLogger) Debugf(string, ...interface{}) {}
+
 func NewBadger(config *Config) (*Badger, error) {
 	var (
 		dir = config.Dir
@@ -48,7 +64,7 @@ func NewBadger(config *Config) (*Badger, error) {
 	}
 
 	opts := badger.DefaultOptions(dir).
-		WithLogger(log.StandardLogger()).
+		WithLogger(badgerLogger{}).
 		WithTruncate(true)
 
 	if config.Badger != nil {
@@ -105,6 +121,25 @@ func (b *Badger) AddFeed(_ context.Context, feedID string, feed *model.Feed) err
 		// Append new episodes
 		for _, episode := range feed.Episodes {
 			episodeKey := b.getKey(episodePath, feedID, episode.ID)
+			if feed.Provider == model.ProviderRSS {
+				var old model.Episode
+				err := b.getObj(txn, episodeKey, &old)
+				if err == nil {
+					if old.VideoURL != episode.VideoURL {
+						old.VideoURL = episode.VideoURL
+						if old.Status != model.EpisodeDownloaded {
+							old.Size = episode.Size
+						}
+						if err := b.setObj(txn, episodeKey, &old, true); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if err != model.ErrNotFound {
+					return err
+				}
+			}
 			err := b.setObj(txn, episodeKey, episode, false)
 			if err != nil && err != model.ErrAlreadyExists {
 				return errors.Wrapf(err, "failed to save episode %q", feedID)
@@ -154,6 +189,7 @@ func (b *Badger) WalkFeeds(_ context.Context, cb func(feed *model.Feed) error) e
 				return err
 			}
 
+			feed.ID = string(item.Key()[len(opts.Prefix):])
 			return cb(feed)
 		})
 	})

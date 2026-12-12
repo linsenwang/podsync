@@ -3,6 +3,7 @@ package fs
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -100,4 +101,25 @@ func TestLocal_copyFile(t *testing.T) {
 	stat, err := os.Stat(file)
 	assert.NoError(t, err)
 	assert.EqualValues(t, 3, stat.Size())
+}
+
+func TestAtomicReplacementPreservesPreviousFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewLocal(dir, false)
+	assert.NoError(t, err)
+	_, err = store.Create(testCtx, "show.xml", bytes.NewBufferString("complete"))
+	assert.NoError(t, err)
+	r, w := io.Pipe()
+	go func() {
+		_, _ = w.Write([]byte("partial"))
+		_ = w.CloseWithError(errors.New("interrupted"))
+	}()
+	_, err = store.Create(testCtx, "show.xml", r)
+	assert.Error(t, err)
+	data, err := os.ReadFile(filepath.Join(dir, "show.xml"))
+	assert.NoError(t, err)
+	assert.Equal(t, "complete", string(data))
+	entries, err := os.ReadDir(dir)
+	assert.NoError(t, err)
+	assert.Len(t, entries, 1)
 }

@@ -2,6 +2,7 @@ package feed
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/url"
 	"path"
@@ -193,8 +194,8 @@ func Build(_ context.Context, feed *model.Feed, cfg *Config, hostname string) (*
 			enclosureType = EnclosureFromExtension(cfg)
 		}
 
-		if isRSS {
-			// RSS feeds are cached, not mirrored: keep the original media URL.
+		if isRSS && episode.Status != model.EpisodeDownloaded {
+			// Keep the archive playable while local copies are pending.
 			item.AddEnclosure(episode.VideoURL, EnclosureFromURL(episode.VideoURL), episode.Size)
 		} else {
 			var (
@@ -233,6 +234,10 @@ func EpisodeName(feedConfig *Config, episode *model.Episode) string {
 		ext = feedConfig.CustomFormat.Extension
 	}
 
+	// RSS GUIDs can be full URLs. Preserve them in XML and the database only.
+	if feedConfig.Provider == model.ProviderRSS {
+		return fmt.Sprintf("%x.%s", sha256.Sum256([]byte(episode.ID)), ext)
+	}
 	return fmt.Sprintf("%s.%s", episode.ID, ext)
 }
 

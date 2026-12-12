@@ -23,8 +23,20 @@ import (
 )
 
 // FieldHighlight flags a log entry for the CLI to render as a whole-line highlight
-// (see lineHighlightFormatter in cmd/podsync).
-const FieldHighlight = "highlight"
+// (see lineHighlightFormatter in cmd/podsync). The value selects the reason:
+// update lines use the provider colour, success is green, warnings are yellow.
+const (
+	FieldHighlight   = "highlight"
+	HighlightUpdate  = "update"
+	HighlightSuccess = "success"
+	HighlightWarning = "warning"
+)
+
+type downloadStats struct {
+	downloaded int
+	skipped    int
+	failed     int
+}
 
 type Downloader interface {
 	Download(ctx context.Context, feedConfig *feed.Config, episode *model.Episode) (io.ReadCloser, error)
@@ -34,6 +46,7 @@ type Downloader interface {
 type TokenList []string
 
 type Manager struct {
+	monitor    monitor
 	hostname   string
 	downloader Downloader
 	db         db.Storage
@@ -41,7 +54,10 @@ type Manager struct {
 	feeds      map[string]*feed.Config
 	keys       map[model.Provider]feed.KeyProvider
 	// buildOPML 每次 feed 更新都会重写同一个 podsync.opml，并发更新时串行化。
-	opmlMu sync.Mutex
+	opmlMu       sync.Mutex
+	processing   chan struct{}
+	rssDownloads chan struct{}
+	backfill     chan struct{}
 }
 
 func NewUpdater(
@@ -53,54 +69,60 @@ func NewUpdater(
 	fs fs.Storage,
 ) (*Manager, error) {
 	return &Manager{
-		hostname:   hostname,
-		downloader: downloader,
-		db:         db,
-		fs:         fs,
-		feeds:      feeds,
-		keys:       keys,
+		hostname:     hostname,
+		processing:   make(chan struct{}, 2),
+		rssDownloads: make(chan struct{}, 2),
+		backfill:     make(chan struct{}, 1),
+		downloader:   downloader,
+		db:           db,
+		fs:           fs,
+		feeds:        feeds,
+		keys:         keys,
 	}, nil
 }
 
-func (u *Manager) Update(ctx context.Context, feedConfig *feed.Config) error {
-	logger := log.WithFields(log.Fields{
-		"feed_id": feedConfig.ID,
-		"format":  feedConfig.Format,
-		"quality": feedConfig.Quality,
-	})
-	logger.Infof("-> updating %s", feedConfig.URL)
-
-	started := time.Now()
-
+func (u *Manager) Update(ctx context.Context, feedConfig *feed.Config) (result error) {
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if result != nil {
+			u.monitor.stage(feedConfig.ID, &model.Episode{Title: "抓取未完成，请稍后重试"}, "unavailable")
+		} else {
+			u.monitor.stage(feedConfig.ID, &model.Episode{Title: "已完成订阅检查"}, "checked")
+		}
+	}()
 	provider, err := feedProvider(feedConfig)
 	if err != nil {
 		return errors.Wrap(err, "failed to resolve provider")
 	}
 
+	logger := log.WithFields(log.Fields{
+		"feed_id":  feedConfig.ID,
+		"provider": provider,
+	})
+	logger.Debugf("-> updating %s", feedConfig.URL)
+
+	started := time.Now()
+
 	if err := u.updateFeed(ctx, feedConfig, provider); err != nil {
 		return errors.Wrap(err, "update failed")
 	}
 
-	// RSS feeds are hosted as a cached list: episodes keep their original URLs and
-	// podsync never downloads media for them. Only rebuild the XML/OPML.
+	// Make fresh upstream URLs available before a potentially long backfill.
 	if provider == model.ProviderRSS {
 		if err := u.buildXML(ctx, feedConfig); err != nil {
-			return errors.Wrap(err, "xml build failed")
+			return err
 		}
-		if err := u.buildOPML(ctx); err != nil {
-			return errors.Wrap(err, "opml build failed")
-		}
-		logger.Infof("successfully updated feed in %s", time.Since(started))
-		return nil
 	}
-
 	// Fetch episodes for download
 	episodesToDownload, err := u.fetchEpisodes(ctx, feedConfig)
 	if err != nil {
 		return errors.Wrap(err, "fetch episodes failed")
 	}
 
-	if err := u.downloadEpisodes(ctx, feedConfig, episodesToDownload); err != nil {
+	stats, err := u.downloadEpisodes(ctx, feedConfig, provider, episodesToDownload)
+	if err != nil {
 		return errors.Wrap(err, "download failed")
 	}
 
@@ -117,7 +139,22 @@ func (u *Manager) Update(ctx context.Context, feedConfig *feed.Config) error {
 	}
 
 	elapsed := time.Since(started)
-	logger.Infof("successfully updated feed in %s", elapsed)
+	logger.Debugf("successfully updated feed in %s", elapsed)
+
+	// One compact status line per feed. Feeds without new episodes stay quiet so a
+	// full refresh is not drowned in "nothing to do" messages.
+	if stats.downloaded > 0 {
+		logger.WithField(FieldHighlight, HighlightUpdate).
+			Infof("✓ updated: downloaded %d episode(s) in %s", stats.downloaded, elapsed.Round(time.Second))
+	}
+	if stats.skipped > 0 {
+		logger.WithField(FieldHighlight, HighlightWarning).
+			Warnf("skipped %d members-only/charging episode(s)", stats.skipped)
+	}
+	if stats.failed > 0 {
+		logger.WithField(FieldHighlight, HighlightWarning).
+			Warnf("%d episode(s) failed, will retry next update", stats.failed)
+	}
 	return nil
 }
 
@@ -213,14 +250,19 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 		pageSize     = feedConfig.PageSize
 	)
 
-	log.WithFields(log.Fields{"feed_id": feedID, "page_size": pageSize}).Info("fetching episodes for download")
+	log.WithFields(log.Fields{"feed_id": feedID, "page_size": pageSize}).Debug("fetching episodes for download")
 
+	retry, _ := ctx.Value(retryMode{}).(bool)
 	// Build the list of files to download
 	err := u.db.WalkEpisodes(ctx, feedID, func(episode *model.Episode) error {
 		var (
 			logger = log.WithFields(log.Fields{"feed_id": feedID, "episode_id": episode.ID})
 		)
-		if episode.Status != model.EpisodeNew && episode.Status != model.EpisodeError {
+		if retry && episode.Status != model.EpisodeError {
+			return nil
+		}
+		if episode.Status != model.EpisodeNew && episode.Status != model.EpisodeError &&
+			(feedConfig.Provider != model.ProviderRSS || episode.Status != model.EpisodeAvailable) {
 			// File already downloaded
 			logger.Debugf("skipping due to already downloaded")
 			return nil
@@ -230,9 +272,7 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 			return nil
 		}
 
-		// Limit the number of episodes downloaded at once
-		pageSize--
-		if pageSize < 0 {
+		if feedConfig.Provider != model.ProviderRSS && len(downloadList) >= pageSize {
 			return nil
 		}
 
@@ -245,63 +285,125 @@ func (u *Manager) fetchEpisodes(ctx context.Context, feedConfig *feed.Config) ([
 		return nil, errors.Wrapf(err, "failed to build update list")
 	}
 
+	// RSS can return the entire archive. Prioritize fresh episodes over retries
+	// so broken links cannot block the rest of the backfill.
+	if feedConfig.Provider == model.ProviderRSS {
+		sort.SliceStable(downloadList, func(i, j int) bool {
+			a, b := downloadList[i], downloadList[j]
+			if (a.Status == model.EpisodeError) != (b.Status == model.EpisodeError) {
+				return b.Status == model.EpisodeError
+			}
+			return a.PubDate.After(b.PubDate)
+		})
+		downloadList = downloadList[:min(len(downloadList), max(0, pageSize))]
+	}
 	return downloadList, nil
 }
 
-func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config, downloadList []*model.Episode) error {
-	var (
-		downloadCount = len(downloadList)
-		downloaded    = 0
-		feedID        = feedConfig.ID
-	)
+func (u *Manager) downloadEpisodes(
+	ctx context.Context,
+	feedConfig *feed.Config,
+	provider model.Provider,
+	downloadList []*model.Episode,
+) (stats downloadStats, resultErr error) {
+	feedID := feedConfig.ID
 
-	if downloadCount > 0 {
-		// Flagged so the CLI renders the whole line highlighted.
-		log.WithFields(log.Fields{"feed_id": feedID, FieldHighlight: true}).Infof("download count: %d", downloadCount)
-	} else {
-		log.WithField("feed_id", feedID).Info("no episodes to download")
-		return nil
+	if len(downloadList) == 0 {
+		log.WithField("feed_id", feedID).Debug("no episodes to download")
+		return stats, nil
 	}
 
-	// Download pending episodes
+	// The highlighted "new episode(s)" line is the main signal that a feed changed.
+	// The formatter picks the background from the provider field.
+	log.WithFields(log.Fields{
+		"feed_id":      feedID,
+		"provider":     provider,
+		FieldHighlight: HighlightUpdate,
+	}).Infof("new episode(s): %d", len(downloadList))
+
+	for _, ep := range downloadList {
+		u.monitor.stage(feedID, ep, "queued")
+	}
+	defer func() {
+		for _, ep := range downloadList {
+			u.monitor.stage(feedID, ep, "")
+		}
+	}()
+	// Pipeline one download ahead of the processing stage. One consumer per
+	// feed preserves publication order. CPU work is bounded across feeds.
+	local, _ := u.fs.(*fs.Local)
+	jobs := make(chan mediaJob, 1)
+	done := make(chan downloadStats, 1)
+	go func() {
+		var processed downloadStats
+		for job := range jobs {
+			if ctx.Err() != nil {
+				continue
+			}
+			if err := u.publishMedia(ctx, feedConfig, local, job); err != nil {
+				log.WithError(err).WithField("feed_id", feedID).Errorf("processing %s failed; will retry", job.name)
+				u.monitor.stage(feedID, job.episode, "failed")
+				if err := u.db.UpdateEpisode(feedID, job.episode.ID, func(ep *model.Episode) error { ep.Status = model.EpisodeError; return nil }); err != nil {
+					log.WithError(err).Error("saving processing failure")
+				}
+				processed.failed++
+				continue
+			}
+			u.monitor.stage(feedID, job.episode, "done")
+			processed.downloaded++
+			if provider == model.ProviderRSS {
+				if err := u.buildXML(ctx, feedConfig); err != nil {
+					log.WithError(err).Warn("intermediate RSS publish failed")
+				}
+			}
+		}
+		done <- processed
+	}()
+	defer func() {
+		close(jobs)
+		counts := <-done
+		stats.downloaded += counts.downloaded
+		stats.failed += counts.failed
+	}()
 
 	for idx, episode := range downloadList {
 		var (
-			logger      = log.WithFields(log.Fields{"feed_id": feedID, "index": idx, "episode_id": episode.ID})
+			logger      = log.WithFields(log.Fields{"feed_id": feedID, "provider": provider, "index": idx, "episode_id": episode.ID})
 			episodeName = feed.EpisodeName(feedConfig, episode)
 		)
 
-		// Check whether episode already exists
-		size, err := u.fs.Size(ctx, fmt.Sprintf("%s/%s", feedID, episodeName))
-		if err == nil {
-			logger.Infof("episode %q already exists on disk", episode.ID)
-
-			// File already exists, update file status and disk size
-			if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
-				episode.Size = size
-				episode.Status = model.EpisodeDownloaded
-				return nil
-			}); err != nil {
-				logger.WithError(err).Error("failed to update file info")
-				return err
-			}
-
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		name := fmt.Sprintf("%s/%s", feedID, episodeName)
+		job := mediaJob{episode: episode, name: name, staged: name}
+		if local != nil && len(feedConfig.PostEpisodeDownload) > 0 {
+			job.staged = fmt.Sprintf("%s/.pending-%s", feedID, episodeName)
+		}
+		// Only trust an atomic staged copy. A final file without a database
+		// success record may be a partial write from an older version.
+		if size, err := u.fs.Size(ctx, job.staged); err == nil && size > 0 && (job.staged != name || local == nil) {
+			u.monitor.stage(feedID, episode, "waiting")
+			jobs <- job
 			continue
-		} else if !os.IsNotExist(err) {
-			logger.WithError(err).Error("failed to stat file")
-			return err
+		} else if err != nil && !os.IsNotExist(err) {
+			return stats, err
 		}
 
 		// Download episode to disk
 		// We download the episode to a temp directory first to avoid downloading this file by clients
 		// while still being processed by youtube-dl (e.g. a file is being downloaded from YT or encoding in progress)
 
-		logger.Infof("! downloading episode %s", episode.VideoURL)
-		tempFile, err := u.downloader.Download(ctx, feedConfig, episode)
+		tempFile, err := u.downloadMedia(ctx, provider, feedConfig, episode)
 		if err != nil {
 			// YouTube might block host with HTTP Error 429: Too Many Requests
 			// We still need to generate XML, so just stop sending download requests and
 			// retry next time
+			if errors.Is(err, errPaused) {
+				u.monitor.stage(feedID, episode, "")
+				continue
+			}
+			u.monitor.stage(feedID, episode, "")
 			if err == ytdl.ErrTooManyRequests {
 				logger.Warn("server responded with a 'Too Many Requests' error")
 				break
@@ -314,56 +416,117 @@ func (u *Manager) downloadEpisodes(ctx context.Context, feedConfig *feed.Config,
 				break
 			}
 
+			// 充电/会员专属视频：重试也不会成功，标记成 skipped 后不再参与后续刷新。
+			// 每个 episode 只记 debug，最后统一输出一行黄色汇总。
+			if errors.Is(err, ytdl.ErrPremiumOnly) {
+				logger.Debugf("episode %q needs a paid membership, skipping", episode.ID)
+				if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
+					episode.Status = model.EpisodeSkipped
+					return nil
+				}); err != nil {
+					return stats, err
+				}
+				stats.skipped++
+				continue
+			}
+
+			u.monitor.stage(feedID, episode, "failed")
+			stats.failed++
 			if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
 				episode.Status = model.EpisodeError
 				return nil
 			}); err != nil {
-				return err
+				return stats, err
 			}
 
 			continue
 		}
 
-		logger.Debug("copying file")
-		fileSize, err := u.fs.Create(ctx, fmt.Sprintf("%s/%s", feedID, episodeName), tempFile)
+		size, err := u.fs.Create(ctx, job.staged, tempFile)
 		tempFile.Close()
 		if err != nil {
-			logger.WithError(err).Error("failed to copy file")
-			return err
+			return stats, err
 		}
-
-		// Execute post episode download hooks
-		if len(feedConfig.PostEpisodeDownload) > 0 {
-			env := []string{
-				"EPISODE_FILE=" + fmt.Sprintf("%s/%s", feedID, episodeName),
-				"FEED_NAME=" + feedID,
-				"EPISODE_TITLE=" + episode.Title,
-			}
-
-			for i, hook := range feedConfig.PostEpisodeDownload {
-				if err := hook.Invoke(env); err != nil {
-					logger.Errorf("failed to execute post episode download hook %d: %v", i+1, err)
-				} else {
-					logger.Infof("post episode download hook %d executed successfully", i+1)
-				}
-			}
+		if size <= 0 {
+			return stats, errors.New("empty download")
 		}
-
-		// Update file status in database
-
-		logger.Infof("successfully downloaded file %q", episode.ID)
-		if err := u.db.UpdateEpisode(feedID, episode.ID, func(episode *model.Episode) error {
-			episode.Size = fileSize
-			episode.Status = model.EpisodeDownloaded
-			return nil
-		}); err != nil {
-			return err
-		}
-
-		downloaded++
+		u.monitor.stage(feedID, episode, "waiting")
+		jobs <- job
 	}
+	return stats, nil
+}
 
-	log.WithField("feed_id", feedID).Infof("downloaded %d episode(s)", downloaded)
+var errPaused = errors.New("backfill paused")
+
+// Acquire the backfill slot first so a backlog never reserves both
+// download slots. Recent releases can proceed while old episodes wait.
+func (u *Manager) downloadMedia(ctx context.Context, provider model.Provider, cfg *feed.Config, episode *model.Episode) (io.ReadCloser, error) {
+	if provider == model.ProviderRSS {
+		if time.Since(episode.PubDate) > 48*time.Hour {
+			select {
+			case u.backfill <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ytdl.ErrInterrupted
+			}
+			defer func() { <-u.backfill }()
+			if retry, _ := ctx.Value(retryMode{}).(bool); !retry && u.monitor.paused.Load() {
+				return nil, errPaused
+			}
+		}
+		select {
+		case u.rssDownloads <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ytdl.ErrInterrupted
+		}
+		defer func() { <-u.rssDownloads }()
+	}
+	log.WithFields(log.Fields{"feed_id": cfg.ID, "episode_id": episode.ID, "provider": provider}).Info("downloading")
+	u.monitor.stage(cfg.ID, episode, "download")
+	ctx = ytdl.WithProgress(ctx, func(n, total int64) { u.monitor.progress(cfg.ID, episode, n, total) })
+	return u.downloader.Download(ctx, cfg, episode)
+}
+
+type mediaJob struct {
+	episode      *model.Episode
+	name, staged string
+}
+
+func (u *Manager) publishMedia(ctx context.Context, cfg *feed.Config, local *fs.Local, job mediaJob) error {
+	if len(cfg.PostEpisodeDownload) > 0 {
+		select {
+		case u.processing <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() { <-u.processing }()
+		u.monitor.stage(cfg.ID, job.episode, "normalize")
+		env := []string{"EPISODE_FILE=" + job.staged, "FEED_NAME=" + cfg.ID, "EPISODE_TITLE=" + job.episode.Title}
+		for _, hook := range cfg.PostEpisodeDownload {
+			if err := hook.Invoke(env); err != nil {
+				return err
+			}
+		}
+	}
+	size, err := u.fs.Size(ctx, job.staged)
+	if err != nil {
+		return err
+	}
+	if size <= 0 {
+		return errors.New("empty processed media")
+	}
+	if job.staged != job.name {
+		if err := local.Publish(job.staged, job.name); err != nil {
+			return err
+		}
+	}
+	if err := u.db.UpdateEpisode(cfg.ID, job.episode.ID, func(ep *model.Episode) error {
+		ep.Size = size
+		ep.Status = model.EpisodeDownloaded
+		return nil
+	}); err != nil {
+		return err
+	}
+	log.WithFields(log.Fields{"feed_id": cfg.ID, "episode_id": job.episode.ID, FieldHighlight: HighlightSuccess}).Info("✓ downloaded")
 	return nil
 }
 
@@ -394,13 +557,27 @@ func (u *Manager) buildXML(ctx context.Context, feedConfig *feed.Config) error {
 	return nil
 }
 
+// OPML requires channel metadata only, never episode bodies.
+type channelIndex map[string]*model.Feed
+
+func (m channelIndex) GetFeed(_ context.Context, id string) (*model.Feed, error) {
+	if f := m[id]; f != nil {
+		return f, nil
+	}
+	return nil, model.ErrNotFound
+}
+
 func (u *Manager) buildOPML(ctx context.Context) error {
 	u.opmlMu.Lock()
 	defer u.opmlMu.Unlock()
 
 	// Build OPML with data received from builder
 	log.Debug("building podcast OPML")
-	opml, err := feed.BuildOPML(ctx, u.feeds, u.db, u.hostname)
+	channels := channelIndex{}
+	if err := u.db.WalkFeeds(ctx, func(f *model.Feed) error { channels[f.ID] = f; return nil }); err != nil {
+		return err
+	}
+	opml, err := feed.BuildOPML(ctx, u.feeds, channels, u.hostname)
 	if err != nil {
 		return err
 	}

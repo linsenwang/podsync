@@ -1,6 +1,7 @@
 package ytdl
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -49,6 +50,9 @@ var (
 	// ErrInterrupted 表示 yt-dlp 是被进程退出（SIGTERM/容器重启）取消掉的，不是下载本身
 	// 失败。上层据此安静跳过：不刷 ERROR、不把 episode 标记成失败，下次刷新重新排队。
 	ErrInterrupted = errors.New("download interrupted by shutdown")
+	// ErrPremiumOnly 表示 yt-dlp 只能拿到试看/低清流，完整内容需要充电或会员。
+	// 这类视频重试也不会成功，上层把它标记成 skipped，避免每小时重复报错。
+	ErrPremiumOnly = errors.New("premium or members-only video")
 )
 
 // Config is a youtube-dl related configuration
@@ -149,7 +153,8 @@ func (dl *YoutubeDl) ensureDependencies(ctx context.Context) error {
 			return errors.Wrap(err, "could not get ffmpeg version")
 		}
 
-		log.Infof("found ffmpeg: %s", output)
+		log.Info("found ffmpeg")
+		log.Debugf("ffmpeg version: %s", output)
 	}
 
 	if path, err := exec.LookPath("avconv"); err == nil {
@@ -160,7 +165,8 @@ func (dl *YoutubeDl) ensureDependencies(ctx context.Context) error {
 			return errors.Wrap(err, "could not get avconv version")
 		}
 
-		log.Infof("found avconv: %s", output)
+		log.Info("found avconv")
+		log.Debugf("avconv version: %s", output)
 	}
 
 	if !found {
@@ -186,7 +192,7 @@ func (dl *YoutubeDl) Update(ctx context.Context) error {
 }
 
 func (dl *YoutubeDl) PlaylistMetadata(ctx context.Context, url string) (metadata PlaylistMetadata, err error) {
-	log.Info("getting playlist metadata for: ", url)
+	log.Debug("getting playlist metadata for: ", url)
 	args := []string{
 		"--playlist-items", "0",
 		"-J",            // JSON output
@@ -203,15 +209,15 @@ func (dl *YoutubeDl) PlaylistMetadata(ctx context.Context, url string) (metadata
 			return PlaylistMetadata{}, ErrInterrupted
 		}
 
-		log.WithError(err).Errorf("youtube-dl error: %s", url)
-
 		// YouTube might block host with HTTP Error 429: Too Many Requests
 		if strings.Contains(output, "HTTP Error 429") {
 			return PlaylistMetadata{}, ErrTooManyRequests
 		}
 
-		log.Error(output)
-		return PlaylistMetadata{}, errors.New(output)
+		summary := summarizeYtDlpError(output)
+		log.WithError(err).Errorf("youtube-dl metadata failed: %s", summary)
+		log.Debug(output)
+		return PlaylistMetadata{}, errors.New(summary)
 	}
 
 	var playlistMetadata PlaylistMetadata
@@ -235,8 +241,11 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 	}()
 
 	// filePath with YoutubeDl template format
-	filePath := filepath.Join(tmpDir, fmt.Sprintf("%s.%s", episode.ID, "%(ext)s"))
+	filePath := filepath.Join(tmpDir, "media.%(ext)s")
 
+	if feedConfig.OriginalAudio {
+		filePath = filepath.Join(tmpDir, "media.raw")
+	}
 	args := buildArgs(feedConfig, episode, filePath)
 
 	dl.updateLock.RLock()
@@ -251,16 +260,23 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 			return nil, ErrInterrupted
 		}
 
-		log.WithError(err).Errorf("youtube-dl error: %s", filePath)
+		// 充电/会员专属视频：yt-dlp 只能拿到试看流，重试不会成功。安静地返回
+		// 一个专用错误，由 updater 标记成 skipped 并输出一行黄色提示。
+		if isPremiumOnly(output) {
+			log.WithField("episode_id", episode.ID).Debug(output)
+			return nil, ErrPremiumOnly
+		}
 
 		// YouTube might block host with HTTP Error 429: Too Many Requests
 		if strings.Contains(output, "HTTP Error 429") {
 			return nil, ErrTooManyRequests
 		}
 
-		log.Error(output)
+		summary := summarizeYtDlpError(output)
+		log.WithError(err).WithField("episode_id", episode.ID).Errorf("youtube-dl failed: %s", summary)
+		log.Debug(output)
 
-		return nil, errors.New(output)
+		return nil, errors.New(summary)
 	}
 
 	ext := "mp4"
@@ -272,7 +288,9 @@ func (dl *YoutubeDl) Download(ctx context.Context, feedConfig *feed.Config, epis
 	}
 
 	// filePath now with the final extension
-	filePath = filepath.Join(tmpDir, fmt.Sprintf("%s.%s", episode.ID, ext))
+	if !feedConfig.OriginalAudio {
+		filePath = filepath.Join(tmpDir, "media."+ext)
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to open downloaded file")
@@ -285,8 +303,19 @@ func (dl *YoutubeDl) exec(ctx context.Context, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, dl.timeout)
 	defer cancel()
 
+	progress, _ := ctx.Value(progressKey{}).(progressFunc)
+	if progress != nil {
+		args = append([]string{"--newline", "--progress", "--progress-delta", "1", "--progress-template", "download:podsync-progress %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"}, args...)
+	}
 	cmd := exec.CommandContext(ctx, dl.path, args...)
-	output, err := cmd.CombinedOutput()
+	var buf bytes.Buffer
+	var outputWriter io.Writer = &buf
+	if progress != nil {
+		outputWriter = io.MultiWriter(&buf, &progressWriter{emit: progress})
+	}
+	cmd.Stdout, cmd.Stderr = outputWriter, outputWriter
+	err := cmd.Run()
+	output := buf.Bytes()
 	if err != nil {
 		// 父 ctx 被取消 = 进程正在退出，此时 exec 会直接杀掉 yt-dlp（signal: killed）。
 		// 这不是下载失败，单独归类，交给上层安静跳过。
@@ -298,6 +327,60 @@ func (dl *YoutubeDl) exec(ctx context.Context, args ...string) (string, error) {
 	}
 
 	return string(output), nil
+}
+
+// isPremiumOnly reports whether yt-dlp failed because the media needs a paid
+// membership. Bilibili calls these 充电专属 (upower-exclusive) videos; YouTube
+// calls them members-only. Both produce a full extractor log, so match a few
+// stable phrases instead of the whole output.
+func isPremiumOnly(output string) bool {
+	lower := strings.ToLower(output)
+
+	for _, phrase := range []string{
+		"you have to become a premium member",
+		"available to this channel's members",
+		"members-only",
+		"join this channel",
+		"upower",
+		"充电专属",
+		"充电视频",
+		"大会员专享",
+		"会员专享",
+		"仅限会员",
+	} {
+		if strings.Contains(lower, strings.ToLower(phrase)) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// summarizeYtDlpError turns yt-dlp's multi-line output into a single readable
+// line. The full output still goes to debug for troubleshooting.
+func summarizeYtDlpError(output string) string {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "ERROR:") {
+			return truncateText(line, 500)
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			return truncateText(line, 500)
+		}
+	}
+	return "unknown yt-dlp error"
+}
+
+func truncateText(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "..."
 }
 
 func buildArgs(feedConfig *feed.Config, episode *model.Episode, outputFilePath string) []string {
@@ -324,7 +407,15 @@ func buildArgs(feedConfig *feed.Config, episode *model.Episode, outputFilePath s
 			format = "worstaudio"
 		}
 
-		args = append(args, "--extract-audio", "--audio-format", "mp3", "--format", format)
+		if feedConfig.Provider == model.ProviderRSS {
+			// Direct enclosures may lack codec metadata.
+			format += "/best"
+			args = append(args, "--no-playlist")
+		}
+		if !feedConfig.OriginalAudio {
+			args = append(args, "--extract-audio", "--audio-format", "mp3")
+		}
+		args = append(args, "--format", format)
 
 	default:
 		args = append(args, "--audio-format", feedConfig.CustomFormat.Extension, "--format", feedConfig.CustomFormat.YouTubeDLFormat)

@@ -74,7 +74,10 @@ const (
 	EpisodeDownloaded = EpisodeStatus("downloaded") // Downloaded, encoded and available for download
 	EpisodeError      = EpisodeStatus("error")      // Could not download, will retry
 	EpisodeCleaned    = EpisodeStatus("cleaned")    // Downloaded and later removed from disk due to update strategy
-	// EpisodeAvailable marks an episode that exists upstream but is served from its
-	// original URL (RSS feeds). It is never downloaded or cleaned up.
+	// EpisodeSkipped marks an episode that cannot be downloaded without a paid
+	// membership (for example a Bilibili 充电专属 video). It is not retried and is
+	// left out of the generated feed.
+	EpisodeSkipped = EpisodeStatus("skipped")
+	// EpisodeAvailable marks RSS media available upstream pending download.
 	EpisodeAvailable = EpisodeStatus("available")
 )

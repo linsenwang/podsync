@@ -3,6 +3,7 @@ package feed
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gilliek/go-opml/opml"
@@ -18,7 +19,7 @@ func BuildOPML(ctx context.Context, feeds map[string]*Config, db feedProvider, h
 	doc.Body = opml.Body{}
 
 	for _, feed := range feeds {
-		if !feed.IsEnabled() {
+		if !feed.IsEnabled() || !feed.OPML {
 			continue
 		}
 
@@ -31,10 +32,6 @@ func BuildOPML(ctx context.Context, feeds map[string]*Config, db feedProvider, h
 			return "", errors.Wrapf(err, "failed to query feed %q", feed.ID)
 		}
 
-		if !feed.OPML {
-			continue
-		}
-
 		outline := opml.Outline{
 			Title:  f.Title,
 			Text:   f.Description,
@@ -45,6 +42,9 @@ func BuildOPML(ctx context.Context, feeds map[string]*Config, db feedProvider, h
 		doc.Body.Outlines = append(doc.Body.Outlines, outline)
 	}
 
+	sort.Slice(doc.Body.Outlines, func(i, j int) bool {
+		return doc.Body.Outlines[i].XMLURL < doc.Body.Outlines[j].XMLURL
+	})
 	out, err := doc.XML()
 	if err != nil {
 		return "", errors.Wrap(err, "failed to marshal OPML")

@@ -131,7 +131,7 @@ func (c *APIClient) DoRequest(endpoint, url string, result any) error {
 				"url":      url,
 				"attempt":  attempt,
 				"backoff":  backoff,
-			}).Warn("bilibili request was banned, retrying")
+			}).Debug("bilibili request was banned, retrying")
 			time.Sleep(backoff)
 		}
 

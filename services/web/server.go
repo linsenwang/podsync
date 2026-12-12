@@ -23,6 +23,7 @@ type Server struct {
 }
 
 type Options struct {
+	Controls       *Controls
 	ConfigPath     string
 	Feeds          map[string]*feed.Config
 	SetFeedEnabled func(ctx context.Context, feedID string, enabled bool) error
@@ -78,13 +79,23 @@ func New(cfg Config, storage http.FileSystem, database db.Storage, options Optio
 	fileServer := http.FileServer(storage)
 
 	log.Debugf("handle path: /%s", cfg.Path)
-	mux.Handle(fmt.Sprintf("/%s", cfg.Path), fileServer)
+	mux.HandleFunc(fmt.Sprintf("/%s", cfg.Path), func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/.") {
+			http.NotFound(w, r)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	})
 
 	// Add health check endpoint
+	mux.HandleFunc("/live", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/health", srv.healthCheckHandler)
 
 	if cfg.WebUIEnabled {
 		InstallFeedLogHook(DefaultFeedLogStore)
+		if options.Controls != nil {
+			mux.HandleFunc("/api/dashboard", srv.dashboard)
+		}
 		mux.HandleFunc("/api/feeds", srv.feedsHandler)
 		mux.HandleFunc("/api/feeds/", srv.feedHandler)
 	}

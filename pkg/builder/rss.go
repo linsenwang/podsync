@@ -21,8 +21,7 @@ const (
 )
 
 // RSSBuilder fetches an existing podcast RSS feed and turns it into a podsync
-// feed. Unlike the other builders it does not download media: episodes keep
-// their original enclosure URL and only the feed XML is hosted locally.
+// feed. The updater downloads enclosures in batches.
 type RSSBuilder struct {
 	client *http.Client
 }
@@ -98,7 +97,7 @@ func (b *RSSBuilder) Build(ctx context.Context, cfg *feed.Config) (*model.Feed, 
 	seen := make(map[string]struct{}, len(channel.Items))
 	for _, item := range channel.Items {
 		episode := buildEpisode(item, coverArt)
-		if episode.VideoURL == "" {
+		if !strings.HasPrefix(episode.VideoURL, "https://") && !strings.HasPrefix(episode.VideoURL, "http://") {
 			continue
 		}
 		if _, ok := seen[episode.ID]; ok {
