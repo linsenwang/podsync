@@ -1,12 +1,12 @@
 package update
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,7 +54,7 @@ type Manager struct {
 	fs         fs.Storage
 	feeds      map[string]*feed.Config
 	keys       map[model.Provider]feed.KeyProvider
-	// buildOPML 每次 feed 更新都会重写同一个 podsync.opml，并发更新时串行化。
+	// buildOPML 每次 feed 更新都会检查同一个 podsync.opml，并发更新时串行化。
 	opmlMu       sync.Mutex
 	processing   chan struct{}
 	rssDownloads chan struct{}
@@ -550,12 +550,12 @@ func (u *Manager) buildXML(ctx context.Context, feedConfig *feed.Config) error {
 		return err
 	}
 
-	var (
-		reader  = bytes.NewReader([]byte(podcast.String()))
-		xmlName = fmt.Sprintf("%s.xml", feedConfig.ID)
-	)
-
-	if _, err := u.fs.Create(ctx, xmlName, reader); err != nil {
+	name := feedConfig.ID + ".xml"
+	doc := podcast.String()
+	if local, ok := u.fs.(*fs.Local); ok && unchangedDocument(local, name, doc, f.PubDate.IsZero()) {
+		return nil
+	}
+	if _, err := u.fs.Create(ctx, name, strings.NewReader(doc)); err != nil {
 		return errors.Wrap(err, "failed to upload new XML feed")
 	}
 
@@ -587,12 +587,11 @@ func (u *Manager) buildOPML(ctx context.Context) error {
 		return err
 	}
 
-	var (
-		reader  = bytes.NewReader([]byte(opml))
-		xmlName = fmt.Sprintf("%s.opml", "podsync")
-	)
-
-	if _, err := u.fs.Create(ctx, xmlName, reader); err != nil {
+	const name = "podsync.opml"
+	if local, ok := u.fs.(*fs.Local); ok && unchangedDocument(local, name, opml, false) {
+		return nil
+	}
+	if _, err := u.fs.Create(ctx, name, strings.NewReader(opml)); err != nil {
 		return errors.Wrap(err, "failed to upload OPML")
 	}
 

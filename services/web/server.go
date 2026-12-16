@@ -84,6 +84,11 @@ func New(cfg Config, storage http.FileSystem, database db.Storage, options Optio
 			http.NotFound(w, r)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, ".xml") || strings.HasSuffix(r.URL.Path, ".opml") {
+			if serveDocument(w, r, storage) {
+				return
+			}
+		}
 		fileServer.ServeHTTP(w, r)
 	})
 
@@ -128,6 +133,24 @@ func New(cfg Config, storage http.FileSystem, database db.Storage, options Optio
 	srv.Handler = mux
 
 	return &srv
+}
+
+// Use the same open file for the validator and the response. An atomic
+// replacement during a request must not pair new data with an old ETag.
+// Last-Modified alone cannot distinguish multiple updates within a second.
+func serveDocument(w http.ResponseWriter, r *http.Request, storage http.FileSystem) bool {
+	f, err := storage.Open(r.URL.Path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.ModTime().IsZero() {
+		return false
+	}
+	w.Header().Set("ETag", fmt.Sprintf(`W/"%x-%x"`, info.ModTime().UnixNano(), info.Size()))
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	return true
 }
 
 type HealthStatus struct {
