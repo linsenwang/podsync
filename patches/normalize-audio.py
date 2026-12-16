@@ -13,7 +13,7 @@
     只有静态增益能把响度带到目标附近时才用这一条。
   * 峰值把静态增益卡死（继续静音会差好几 LU）、或不是 MP3 时，用 ffmpeg
     loudnorm 重编码；能线性补偿就用 linear，否则用 dynamic 压缩动态范围。
-  * 目标是 -16 LUFS / -1.5 dBTP，播客的通用标准。
+  * 目标是 -14 LUFS / -1.5 dBTP，保留编码峰值余量。
   * 顺带压体积：L-R 比中置低 24 dB 以上的双单声道降到 64k mono，
     真实立体声降到 96k stereo；码率已经在目标 12% 以内的不再重编码。
 
@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("PODSYNC_DATA_DIR", "/app/data"))
-TARGET_I = -16.0          # integrated loudness, LUFS
+TARGET_I = -14.0          # integrated loudness, LUFS
 TARGET_TP = -1.5          # true peak, dBTP
 ENCODE_TP = -2.5          # 重编码再留 1 dB，抵消 MP3/AAC 编码后的 true peak 过冲
 TARGET_LRA = 11.0         # loudness range
@@ -255,22 +255,22 @@ def normalize(path: Path, force: bool = False, dry_run: bool = False) -> str:
         return "skip"
 
     target_gain = TARGET_I - loud["input_i"]
-    # 静态增益不能把 true peak 推过 -0.5 dB；峰值把增益卡死时，
+    # 静态增益不能把 true peak 推过 TARGET_TP；峰值把增益卡死时，
     # 继续做静态增益只能得到 -25 LUFS 这种半成品，改走动态重编码。
-    headroom = -0.5 - loud["input_tp"]
-    dynamic = target_gain > headroom + 2.0
+    headroom = TARGET_TP - loud["input_tp"]
+    dynamic = target_gain > headroom + TOLERANCE_LU
 
     # MP3 优先走 mp3gain：直接改每帧的 global_gain，无损、文件大小不变，
     # 也比解码重编码快得多（现有本地音频全是 mp3）。只有不需要压缩、
-    # 且静态增益能把响度带到目标 ±2 LU 以内时才用它。
+    # 且静态增益能把响度带到目标 ±1 LU 以内时才用它。
     if not convert and ext == ".mp3" and shutil.which("mp3gain") and not need_compress:
-        steps = gain_steps(min(target_gain, headroom))
+        steps = min(gain_steps(target_gain), math.floor(headroom / 1.5))
         actual_i = loud["input_i"] + steps * 1.5
-        if steps == 0 and abs(loud["input_i"] - TARGET_I) <= 2.0:
+        if steps == 0 and abs(loud["input_i"] - TARGET_I) <= TOLERANCE_LU:
             log(f"{name}: already {loud['input_i']:.1f} LUFS, {src_kbps}k "
                 f"{'mono' if mono else 'stereo'}, skip")
             return "skip"
-        if steps != 0 and abs(actual_i - TARGET_I) <= 2.0:
+        if steps != 0 and abs(actual_i - TARGET_I) <= TOLERANCE_LU:
             if dry_run:
                 log(f"{name}: would apply {steps * 1.5:+.1f} dB (lossless) "
                     f"{loud['input_i']:.1f} -> {actual_i:.1f} LUFS")
@@ -339,7 +339,7 @@ def normalize(path: Path, force: bool = False, dry_run: bool = False) -> str:
         af += ":linear=true"
         # 线性增益时编码器仍可能在峰值上冒一点，编码前限幅留余量；
         # dynamic 模式 loudnorm 自带限幅，再加一层会把整体响度压到 -18。
-        af += ",alimiter=level_in=1:level_out=1:limit=0.5:attack=5:release=50:level=false"
+        af += f",alimiter=level_in=1:level_out=1:limit={10 ** (ENCODE_TP / 20):.6f}:attack=5:release=50:level=false"
     cmd = [
         "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", str(path),
         "-map", "0:a:0", "-map_metadata", "0",
